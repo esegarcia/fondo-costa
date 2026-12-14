@@ -100,7 +100,7 @@
       }
     }
 
-    if (bestProps && minDist <= 3000) {
+    if (bestProps && minDist <= 10000) {
       return { props: bestProps, approxDist: Math.round(minDist) };
     }
     return null;
@@ -144,7 +144,7 @@
     if (!match) {
       swatchEl.style.background = "#475569";
       titleEl.textContent = "Fuera de área costera de Asturias";
-      detailEl.textContent = "No hay polígonos marinos a menos de 3 km de estas coordenadas.";
+      detailEl.textContent = "No hay polígonos marinos a menos de 10 km de estas coordenadas.";
       return;
     }
 
