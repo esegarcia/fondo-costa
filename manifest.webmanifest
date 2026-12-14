@@ -1,0 +1,20 @@
+{
+  "name": "Fondo Costa Asturias",
+  "short_name": "FondoCosta",
+  "description": "Consulta offline de sustratos marinos en la costa de Asturias (EMODnet Geology CC BY 4.0).",
+  "start_url": "./index.html",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#0b1320",
+  "theme_color": "#0b1320",
+  "lang": "es-ES",
+  "icons": [
+    {
+      "src": "icons/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

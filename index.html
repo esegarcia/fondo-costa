@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'self'; form-action 'none';">
+  <meta name="referrer" content="no-referrer">
+  <meta name="theme-color" content="#0b1320">
+  <title>Fondo Costa Asturias — Sustratos Marinos Offline</title>
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" href="icons/icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+  <div class="app-shell">
+    <header class="top-bar">
+      <div>
+        <h1>Fondo Costa Asturias</h1>
+        <p id="status-badge" class="badge">Cargando cartografía local…</p>
+      </div>
+    </header>
+
+    <main class="viewport">
+      <section class="result-card" aria-live="polite">
+        <div class="substrate-header">
+          <span id="substrate-swatch" class="swatch" aria-hidden="true"></span>
+          <div>
+            <span class="label">Sustrato estimado</span>
+            <h2 id="substrate-title">Sin consulta activa</h2>
+          </div>
+        </div>
+        <p id="substrate-detail" class="detail">Pulsa «Consultar GPS» o elige un punto de referencia para inspeccionar el fondo.</p>
+        <dl class="metrics">
+          <div>
+            <dt>Coordenadas objetivo</dt>
+            <dd id="coord-readout">—</dd>
+          </div>
+          <div>
+            <dt>Proyección lance</dt>
+            <dd id="cast-readout">0 m · 0° N</dd>
+          </div>
+        </dl>
+      </section>
+
+      <section class="thumb-controls" aria-label="Controles de consulta">
+        <div class="presets" role="group" aria-label="Puntos de prueba en Asturias">
+          <button type="button" class="chip" data-lat="43.5720" data-lon="-5.6550" data-name="Bahía Gijón">Gijón</button>
+          <button type="button" class="chip" data-lat="43.5820" data-lon="-5.7050" data-name="Torres / Musel">Torres</button>
+          <button type="button" class="chip" data-lat="43.5880" data-lon="-6.5350" data-name="Ría Navia / Torbas">Navia</button>
+          <button type="button" class="chip" data-lat="43.5680" data-lon="-6.5360" data-name="Luarca">Luarca</button>
+        </div>
+
+        <div class="sliders">
+          <label class="control-row">
+            <span>Distancia lance: <strong id="dist-val">0 m</strong></span>
+            <input id="dist-input" type="range" min="0" max="200" step="10" value="0">
+          </label>
+          <label class="control-row">
+            <span>Rumbo lance: <strong id="bearing-val">0° (N)</strong></span>
+            <input id="bearing-input" type="range" min="0" max="350" step="10" value="0">
+          </label>
+        </div>
+
+        <button id="gps-btn" type="button" class="primary-btn">
+          Consultar mi posición GPS
+        </button>
+      </section>
+    </main>
+
+    <footer class="legal-footer">
+      <p><strong>Créditos:</strong> EMODnet Geology / IGME-IEO (<a href="ATTRIBUTION.md" target="_blank" rel="noopener">CC BY 4.0</a>, escala 1:250k).</p>
+      <p><strong>Aviso:</strong> Uso geológico orientativo; no válido para navegación. GPS procesado 100 % en local.</p>
+    </footer>
+  </div>
+  <script src="js/app.js" defer></script>
+</body>
+</html>
