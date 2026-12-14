@@ -1,0 +1,75 @@
+# ==========================================
+# 1. Datos cartográficos crudos y temporales
+# ==========================================
+caps/
+raw/
+gis/
+downloads/
+*.xml
+*.gml
+*.kml
+*.kmz
+*.shp
+*.shx
+*.dbf
+*.prj
+*.cpg
+*.qix
+*.gpkg
+*.mbtiles
+*.pmtiles
+*.tif
+*.tiff
+*.zip
+*.gz
+*.tar
+*.7z
+
+# ==========================================
+# 2. Carpetas de trabajo de IA y temporales
+# ==========================================
+scratch/
+tmp/
+temp/
+.gemini/
+.claude/
+walkthrough.md
+*.bak
+*.swp
+*.swo
+*~
+
+# ==========================================
+# 3. Secretos y configuración local
+# ==========================================
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.crt
+*secret*
+*credential*
+*token*
+config.local.js
+secrets.json
+
+# ==========================================
+# 4. Python / utilidades de recorte y logs
+# ==========================================
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.log
+node_modules/
+
+# ==========================================
+# 5. Sistema operativo y editores
+# ==========================================
+.DS_Store
+Thumbs.db
+Desktop.ini
+.vscode/*
+!.vscode/extensions.json
+.idea/
