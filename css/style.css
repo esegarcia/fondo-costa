@@ -200,6 +200,23 @@ html, body {
   color: #cbd5e1;
 }
 
+.retrieve-warning {
+  margin-top: 8px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid rgba(239, 68, 68, 0.45);
+  border-left: 3px solid #ef4444;
+  background: rgba(239, 68, 68, 0.16);
+  color: #fee2e2;
+  font-size: 0.84rem;
+  font-weight: 600;
+  line-height: 1.35;
+}
+
+.retrieve-warning[hidden] {
+  display: none;
+}
+
 .metrics {
   margin-top: 12px;
   padding-top: 10px;

@@ -20,8 +20,16 @@
   ];
 
   const EMPTY_FC = { type: "FeatureCollection", features: [] };
+  const RETRIEVE_MIN_DIST = 15;
+  const RETRIEVE_FRACTIONS = [0.2, 0.4, 0.6, 0.8];
+  const RETRIEVE_HALF_STEP = 0.1;
+  const NO_DATA_POINT_COLOR = "#64748b";
+  const HARD_ROCK_PATTERN = /rock|roca|bolo|boulder|pedrero|hard/i;
+  const SOFT_SUBSTRATE_PATTERN = /\b(sand|arena|mud|fango)\b/i;
+  const NON_SOFT_PATTERN = /coarse|grava|cascajo|mixed|mixto/i;
 
   let geoData = null;
+  let geoFeatureBboxes = [];
   let basePoint = null;
   let map = null;
   let mapLoaded = false;
@@ -30,6 +38,7 @@
   const statusBadge = document.getElementById("status-badge");
   const titleEl = document.getElementById("substrate-title");
   const detailEl = document.getElementById("substrate-detail");
+  const retrieveWarningEl = document.getElementById("retrieve-warning");
   const swatchEl = document.getElementById("substrate-swatch");
   const coordEl = document.getElementById("coord-readout");
   const castEl = document.getElementById("cast-readout");
@@ -85,9 +94,43 @@
     return distMeters(py, px, ay + t * dy, ax + t * dx);
   }
 
-  function findSubstrate(lon, lat) {
+  function computeGeometryBbox(geometry) {
+    if (!geometry) return null;
+    const polys = geometry.type === "Polygon"
+      ? [geometry.coordinates]
+      : geometry.type === "MultiPolygon"
+        ? geometry.coordinates
+        : [];
+    let minLon = Infinity;
+    let minLat = Infinity;
+    let maxLon = -Infinity;
+    let maxLat = -Infinity;
+    for (const poly of polys) {
+      const outer = poly[0];
+      if (!outer) continue;
+      for (const pt of outer) {
+        if (pt[0] < minLon) minLon = pt[0];
+        if (pt[0] > maxLon) maxLon = pt[0];
+        if (pt[1] < minLat) minLat = pt[1];
+        if (pt[1] > maxLat) maxLat = pt[1];
+      }
+    }
+    return minLon <= maxLon ? [minLon, minLat, maxLon, maxLat] : null;
+  }
+
+  function buildFeatureBboxes(fc) {
+    if (!fc || !Array.isArray(fc.features)) return [];
+    return fc.features.map((feat) => computeGeometryBbox(feat.geometry));
+  }
+
+  function findExactSubstrate(lon, lat) {
     if (!geoData) return null;
-    for (const feat of geoData.features) {
+    for (let i = 0; i < geoData.features.length; i++) {
+      const bbox = geoFeatureBboxes[i];
+      if (bbox && (lon < bbox[0] || lon > bbox[2] || lat < bbox[1] || lat > bbox[3])) {
+        continue;
+      }
+      const feat = geoData.features[i];
       const g = feat.geometry;
       if (!g) continue;
       if (g.type === "Polygon" && pointInPolygon(lon, lat, g.coordinates)) {
@@ -99,6 +142,13 @@
         }
       }
     }
+    return null;
+  }
+
+  function findSubstrate(lon, lat) {
+    if (!geoData) return null;
+    const exact = findExactSubstrate(lon, lat);
+    if (exact) return exact;
 
     let bestProps = null;
     let minDist = Infinity;
@@ -147,6 +197,97 @@
     return dirs[Math.round(deg / 45) % 8];
   }
 
+  function substrateText(props) {
+    if (!props) return "";
+    const info = SUBSTRATE_MAP[props.folk5];
+    return [props.folk5, props.folk7, props.detalle, info ? info.label : ""]
+      .filter(Boolean)
+      .join(" ");
+  }
+
+  function isHardRockySubstrate(props) {
+    if (!props) return false;
+    if (props.folk5 === "5. Rock & boulders") return true;
+    return HARD_ROCK_PATTERN.test(substrateText(props));
+  }
+
+  function isSoftSubstrate(props) {
+    if (!props) return false;
+    if (props.folk5 === "1. Mud to muddy Sand" || props.folk5 === "2. Sand") return true;
+    if (isHardRockySubstrate(props)) return false;
+    const text = substrateText(props);
+    return !NON_SOFT_PATTERN.test(text) && SOFT_SUBSTRATE_PATTERN.test(text);
+  }
+
+  function sampleRetrieveProfile(orig, dest, dist) {
+    if (!geoData || !orig || !dest || dist < RETRIEVE_MIN_DIST) return [];
+    const dLon = dest.lon - orig.lon;
+    const dLat = dest.lat - orig.lat;
+    return RETRIEVE_FRACTIONS.map((fraction) => {
+      const lon = orig.lon + dLon * fraction;
+      const lat = orig.lat + dLat * fraction;
+      const exact = findExactSubstrate(lon, lat);
+      const props = exact ? exact.props : null;
+      const info = props ? SUBSTRATE_MAP[props.folk5] : null;
+      return {
+        fraction,
+        distanceMeters: Math.round(dist * fraction),
+        lon,
+        lat,
+        props,
+        color: info ? info.color : (props ? "#38bdf8" : NO_DATA_POINT_COLOR),
+        isRock: Boolean(props && isHardRockySubstrate(props))
+      };
+    });
+  }
+
+  function buildRetrieveWarning(targetMatch, profilePoints, dist) {
+    if (!targetMatch || !isSoftSubstrate(targetMatch.props) || !profilePoints.length || dist < RETRIEVE_MIN_DIST) {
+      return "";
+    }
+
+    const bands = [];
+    let bandStart = null;
+    let bandEnd = null;
+    for (const pt of profilePoints) {
+      if (pt.isRock) {
+        if (bandStart === null) bandStart = pt.fraction;
+        bandEnd = pt.fraction;
+      } else if (bandStart !== null) {
+        bands.push({
+          from: Math.max(1, Math.round((bandStart - RETRIEVE_HALF_STEP) * dist)),
+          to: Math.min(dist, Math.round((bandEnd + RETRIEVE_HALF_STEP) * dist))
+        });
+        bandStart = null;
+        bandEnd = null;
+      }
+    }
+    if (bandStart !== null) {
+      bands.push({
+        from: Math.max(1, Math.round((bandStart - RETRIEVE_HALF_STEP) * dist)),
+        to: Math.min(dist, Math.round((bandEnd + RETRIEVE_HALF_STEP) * dist))
+      });
+    }
+
+    if (!bands.length) return "";
+    if (bands.length === 1) {
+      return `Atención en recogida: cruza zona de roca entre ${bands[0].from} m y ${bands[0].to} m de la orilla.`;
+    }
+    const ranges = bands.map((b) => `${b.from}–${b.to} m`).join(" y ");
+    return `Atención en recogida: cruza zonas de roca (${ranges} desde la orilla).`;
+  }
+
+  function setRetrieveWarning(message) {
+    if (!retrieveWarningEl) return;
+    if (message) {
+      retrieveWarningEl.textContent = message;
+      retrieveWarningEl.hidden = false;
+    } else {
+      retrieveWarningEl.textContent = "";
+      retrieveWarningEl.hidden = true;
+    }
+  }
+
   function buildMapStyle(pmtilesAbsUrl) {
     return {
       version: 8,
@@ -160,6 +301,10 @@
           data: EMPTY_FC
         },
         "cast-overlay": {
+          type: "geojson",
+          data: EMPTY_FC
+        },
+        "cast-profile": {
           type: "geojson",
           data: EMPTY_FC
         }
@@ -325,6 +470,18 @@
           }
         },
         {
+          id: "cast-profile-points",
+          type: "circle",
+          source: "cast-profile",
+          paint: {
+            "circle-radius": 3.5,
+            "circle-color": ["coalesce", ["get", "color"], NO_DATA_POINT_COLOR],
+            "circle-stroke-width": 1.2,
+            "circle-stroke-color": "#0b1320",
+            "circle-opacity": 0.95
+          }
+        },
+        {
           id: "cast-base",
           type: "circle",
           source: "cast-overlay",
@@ -358,7 +515,32 @@
     if (src) src.setData(geoData);
   }
 
-  function updateMapOverlay(base, target, dist) {
+  function updateCastProfileOverlay(profilePoints) {
+    if (!map || !mapLoaded) return;
+    const src = map.getSource("cast-profile");
+    if (!src) return;
+    if (!profilePoints || !profilePoints.length) {
+      src.setData(EMPTY_FC);
+      return;
+    }
+    const features = profilePoints.map((pt) => ({
+      type: "Feature",
+      properties: {
+        fraction: pt.fraction,
+        distanceMeters: pt.distanceMeters,
+        folk5: pt.props ? pt.props.folk5 : "",
+        color: pt.color,
+        isRock: pt.isRock
+      },
+      geometry: {
+        type: "Point",
+        coordinates: [pt.lon, pt.lat]
+      }
+    }));
+    src.setData({ type: "FeatureCollection", features });
+  }
+
+  function updateMapOverlay(base, target, dist, profilePoints) {
     if (!map || !mapLoaded) return;
     const src = map.getSource("cast-overlay");
     if (!src) return;
@@ -399,6 +581,7 @@
     }
 
     src.setData({ type: "FeatureCollection", features });
+    updateCastProfileOverlay(base && dist >= RETRIEVE_MIN_DIST ? profilePoints : []);
   }
 
   function clearPlaceLabels() {
@@ -558,19 +741,24 @@
     castEl.textContent = `${dist} m · ${bearing}° ${cardinalLabel(bearing)}`;
 
     if (!basePoint) {
-      updateMapOverlay(null, null, 0);
+      updateMapOverlay(null, null, 0, []);
+      setRetrieveWarning("");
       return;
     }
 
     const target = projectPoint(basePoint.lat, basePoint.lon, dist, bearing);
+    const profilePoints = dist >= RETRIEVE_MIN_DIST
+      ? sampleRetrieveProfile(basePoint, target, dist)
+      : [];
     coordEl.textContent = `${target.lat.toFixed(5)}, ${target.lon.toFixed(5)}`;
-    updateMapOverlay(basePoint, target, dist);
+    updateMapOverlay(basePoint, target, dist, profilePoints);
 
     const match = findSubstrate(target.lon, target.lat);
     if (!match) {
       swatchEl.style.background = "#475569";
       titleEl.textContent = "Fuera de área costera de Asturias";
       detailEl.textContent = "No hay polígonos marinos a menos de 10 km de estas coordenadas.";
+      setRetrieveWarning("");
       return;
     }
 
@@ -586,6 +774,7 @@
       ? `Posición en franja costera sin cubrir en 1:250k; polígono marino más próximo a ~${approxDist} m. `
       : "";
     detailEl.textContent = `${prefix}${info.note} (Clase original: ${props.detalle || props.folk7}).`;
+    setRetrieveWarning(buildRetrieveWarning(match, profilePoints, dist));
   }
 
   if (zoomInBtn) {
@@ -659,6 +848,7 @@
     try {
       const res = await fetch("./data/asturias-fondos.geojson");
       geoData = await res.json();
+      geoFeatureBboxes = buildFeatureBboxes(geoData);
       syncFondosSource();
       statusBadge.textContent = `Mapa offline listo · ${geoData.features.length} polígonos`;
       if (basePoint) evaluate();

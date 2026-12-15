@@ -1,4 +1,4 @@
-const CACHE_NAME = "fondo-costa-v4";
+const CACHE_NAME = "fondo-costa-v5";
 const ASSETS = [
   "./",
   "./index.html",
