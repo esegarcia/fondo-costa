@@ -24,9 +24,16 @@
   const RETRIEVE_FRACTIONS = [0.2, 0.4, 0.6, 0.8];
   const RETRIEVE_HALF_STEP = 0.1;
   const NO_DATA_POINT_COLOR = "#64748b";
+  const ROUGH_POINT_COLOR = "#ef4444";
+  const ROUGHNESS_SOURCE_ID = "asturias-detalle";
+  const ROUGHNESS_SOURCE_LAYER = "rugosidad_costa";
+  const ROUGHNESS_PATTERN_ID = "rugosidad-hatch";
+  const ROUGHNESS_SAMPLE_ZOOM = 15;
+  const ROUGHNESS_TILE_CACHE_LIMIT = 64;
   const HARD_ROCK_PATTERN = /rock|roca|bolo|boulder|pedrero|hard/i;
   const SOFT_SUBSTRATE_PATTERN = /\b(sand|arena|mud|fango)\b/i;
   const NON_SOFT_PATTERN = /coarse|grava|cascajo|mixed|mixto/i;
+  const textDecoder = typeof TextDecoder !== "undefined" ? new TextDecoder("utf-8") : null;
 
   let geoData = null;
   let geoFeatureBboxes = [];
@@ -34,6 +41,10 @@
   let map = null;
   let mapLoaded = false;
   let placeMarkers = [];
+  let detallePmtiles = null;
+  let evalSeq = 0;
+  const roughnessTileCache = new Map();
+  const roughnessPending = new Map();
 
   const statusBadge = document.getElementById("status-badge");
   const titleEl = document.getElementById("substrate-title");
@@ -219,6 +230,314 @@
     return !NON_SOFT_PATTERN.test(text) && SOFT_SUBSTRATE_PATTERN.test(text);
   }
 
+  function decodeUtf8(bytes, start, end) {
+    const slice = bytes.subarray(start, end);
+    if (textDecoder) return textDecoder.decode(slice);
+    let out = "";
+    for (let i = 0; i < slice.length; i++) out += String.fromCharCode(slice[i]);
+    return out;
+  }
+
+  function readVarint(bytes, state) {
+    let result = 0;
+    let multiplier = 1;
+    while (state.pos < bytes.length) {
+      const b = bytes[state.pos++];
+      result += (b & 0x7f) * multiplier;
+      if (b < 0x80) return result;
+      multiplier *= 128;
+    }
+    return result;
+  }
+
+  function skipProtobufField(bytes, state, wireType) {
+    if (wireType === 0) {
+      readVarint(bytes, state);
+    } else if (wireType === 1) {
+      state.pos += 8;
+    } else if (wireType === 2) {
+      const len = readVarint(bytes, state);
+      state.pos += len;
+    } else if (wireType === 5) {
+      state.pos += 4;
+    } else {
+      state.pos = bytes.length;
+    }
+  }
+
+  function decodeZigZag(n) {
+    return (n >>> 1) ^ -(n & 1);
+  }
+
+  function decodeMvtValue(bytes, start, end) {
+    const state = { pos: start };
+    while (state.pos < end) {
+      const tag = readVarint(bytes, state);
+      const field = tag >>> 3;
+      const wt = tag & 7;
+      if (field === 1 && wt === 2) {
+        const len = readVarint(bytes, state);
+        return decodeUtf8(bytes, state.pos, state.pos + len);
+      }
+      if (field === 2 && wt === 5) {
+        const dv = new DataView(bytes.buffer, bytes.byteOffset + state.pos, 4);
+        return dv.getFloat32(0, true);
+      }
+      if (field === 3 && wt === 1) {
+        const dv = new DataView(bytes.buffer, bytes.byteOffset + state.pos, 8);
+        return dv.getFloat64(0, true);
+      }
+      if ((field === 4 || field === 5) && wt === 0) {
+        return readVarint(bytes, state);
+      }
+      if (field === 6 && wt === 0) {
+        return decodeZigZag(readVarint(bytes, state));
+      }
+      if (field === 7 && wt === 0) {
+        return Boolean(readVarint(bytes, state));
+      }
+      skipProtobufField(bytes, state, wt);
+    }
+    return null;
+  }
+
+  function computeRingBbox(ring) {
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    for (const pt of ring) {
+      if (pt[0] < minX) minX = pt[0];
+      if (pt[0] > maxX) maxX = pt[0];
+      if (pt[1] < minY) minY = pt[1];
+      if (pt[1] > maxY) maxY = pt[1];
+    }
+    return [minX, minY, maxX, maxY];
+  }
+
+  function decodeMvtPolygonFeature(bytes, start, end, keys, values) {
+    const state = { pos: start };
+    let geomType = 0;
+    let claseVal = null;
+    let geomStart = -1;
+    let geomEnd = -1;
+
+    while (state.pos < end) {
+      const tag = readVarint(bytes, state);
+      const field = tag >>> 3;
+      const wt = tag & 7;
+      if (field === 2 && wt === 2) {
+        const len = readVarint(bytes, state);
+        const tagEnd = state.pos + len;
+        while (state.pos < tagEnd) {
+          const kIdx = readVarint(bytes, state);
+          const vIdx = readVarint(bytes, state);
+          if (keys[kIdx] === "clase") {
+            claseVal = Number(values[vIdx]);
+          }
+        }
+      } else if (field === 3 && wt === 0) {
+        geomType = readVarint(bytes, state);
+      } else if (field === 4 && wt === 2) {
+        const len = readVarint(bytes, state);
+        geomStart = state.pos;
+        geomEnd = state.pos + len;
+        state.pos = geomEnd;
+      } else {
+        skipProtobufField(bytes, state, wt);
+      }
+    }
+
+    if (geomType !== 3 || claseVal !== 1 || geomStart < 0) return [];
+
+    const gState = { pos: geomStart };
+    let x = 0;
+    let y = 0;
+    let ring = [];
+    const polygons = [];
+    let currentPoly = null;
+
+    while (gState.pos < geomEnd) {
+      const cmdInt = readVarint(bytes, gState);
+      const cmd = cmdInt & 0x7;
+      const count = cmdInt >>> 3;
+      if (cmd === 1) {
+        for (let i = 0; i < count; i++) {
+          x += decodeZigZag(readVarint(bytes, gState));
+          y += decodeZigZag(readVarint(bytes, gState));
+          ring = [[x, y]];
+        }
+      } else if (cmd === 2) {
+        for (let i = 0; i < count; i++) {
+          x += decodeZigZag(readVarint(bytes, gState));
+          y += decodeZigZag(readVarint(bytes, gState));
+          ring.push([x, y]);
+        }
+      } else if (cmd === 7) {
+        for (let i = 0; i < count; i++) {
+          if (ring.length >= 3) {
+            ring.push(ring[0]);
+            let signedArea = 0;
+            for (let k = 0; k < ring.length - 1; k++) {
+              signedArea += ring[k][0] * ring[k + 1][1] - ring[k + 1][0] * ring[k][1];
+            }
+            if (signedArea > 0) {
+              currentPoly = { rings: [ring], bbox: computeRingBbox(ring) };
+              polygons.push(currentPoly);
+            } else if (signedArea < 0 && currentPoly) {
+              currentPoly.rings.push(ring);
+            }
+          }
+          ring = [];
+        }
+      } else {
+        break;
+      }
+    }
+
+    return polygons;
+  }
+
+  function decodeRoughnessMvt(buffer) {
+    if (!buffer || !buffer.byteLength) return null;
+    const bytes = new Uint8Array(buffer);
+    const state = { pos: 0 };
+
+    while (state.pos < bytes.length) {
+      const tag = readVarint(bytes, state);
+      const field = tag >>> 3;
+      const wt = tag & 7;
+      if (field === 3 && wt === 2) {
+        const len = readVarint(bytes, state);
+        const layerStart = state.pos;
+        const layerEnd = state.pos + len;
+        state.pos = layerEnd;
+
+        const lState = { pos: layerStart };
+        let name = "";
+        let extent = 4096;
+        const keys = [];
+        const values = [];
+        const featRanges = [];
+
+        while (lState.pos < layerEnd) {
+          const lTag = readVarint(bytes, lState);
+          const lField = lTag >>> 3;
+          const lWt = lTag & 7;
+          if (lField === 1 && lWt === 2) {
+            const nLen = readVarint(bytes, lState);
+            name = decodeUtf8(bytes, lState.pos, lState.pos + nLen);
+            lState.pos += nLen;
+          } else if (lField === 2 && lWt === 2) {
+            const fLen = readVarint(bytes, lState);
+            featRanges.push([lState.pos, lState.pos + fLen]);
+            lState.pos += fLen;
+          } else if (lField === 3 && lWt === 2) {
+            const kLen = readVarint(bytes, lState);
+            keys.push(decodeUtf8(bytes, lState.pos, lState.pos + kLen));
+            lState.pos += kLen;
+          } else if (lField === 4 && lWt === 2) {
+            const vLen = readVarint(bytes, lState);
+            values.push(decodeMvtValue(bytes, lState.pos, lState.pos + vLen));
+            lState.pos += vLen;
+          } else if (lField === 5 && lWt === 0) {
+            extent = readVarint(bytes, lState);
+          } else {
+            skipProtobufField(bytes, lState, lWt);
+          }
+        }
+
+        if (name === ROUGHNESS_SOURCE_LAYER) {
+          const polygons = [];
+          for (const [fStart, fEnd] of featRanges) {
+            const decoded = decodeMvtPolygonFeature(bytes, fStart, fEnd, keys, values);
+            for (const poly of decoded) polygons.push(poly);
+          }
+          return polygons.length ? { extent, polygons } : null;
+        }
+      } else {
+        skipProtobufField(bytes, state, wt);
+      }
+    }
+    return null;
+  }
+
+  function lonLatToTileCoord(lon, lat, z) {
+    const n = 2 ** z;
+    const xFloat = ((lon + 180) / 360) * n;
+    const latRad = (lat * Math.PI) / 180;
+    const yFloat = ((1 - Math.log(Math.tan(latRad) + 1 / Math.cos(latRad)) / Math.PI) / 2) * n;
+    const tx = Math.floor(xFloat);
+    const ty = Math.floor(yFloat);
+    return {
+      z,
+      tx,
+      ty,
+      key: `${z}/${tx}/${ty}`,
+      fracX: xFloat - tx,
+      fracY: yFloat - ty
+    };
+  }
+
+  function cacheRoughnessTile(key, value) {
+    if (roughnessTileCache.has(key)) {
+      roughnessTileCache.delete(key);
+    } else if (roughnessTileCache.size >= ROUGHNESS_TILE_CACHE_LIMIT) {
+      const oldestKey = roughnessTileCache.keys().next().value;
+      roughnessTileCache.delete(oldestKey);
+    }
+    roughnessTileCache.set(key, value);
+  }
+
+  function loadRoughnessTile(tile) {
+    if (!detallePmtiles) return Promise.resolve(null);
+    if (roughnessTileCache.has(tile.key)) {
+      return Promise.resolve(roughnessTileCache.get(tile.key));
+    }
+    if (roughnessPending.has(tile.key)) {
+      return roughnessPending.get(tile.key);
+    }
+
+    const promise = detallePmtiles
+      .getZxy(tile.z, tile.tx, tile.ty)
+      .then((resp) => {
+        const parsed = resp && resp.data ? decodeRoughnessMvt(resp.data) : null;
+        cacheRoughnessTile(tile.key, parsed);
+        return parsed;
+      })
+      .catch(() => null)
+      .finally(() => {
+        roughnessPending.delete(tile.key);
+      });
+
+    roughnessPending.set(tile.key, promise);
+    return promise;
+  }
+
+  function sampleRoughnessCached(lon, lat) {
+    const tile = lonLatToTileCoord(lon, lat, ROUGHNESS_SAMPLE_ZOOM);
+    if (!detallePmtiles) {
+      return { ready: true, isRough: false, tile };
+    }
+    if (!roughnessTileCache.has(tile.key)) {
+      return { ready: false, isRough: false, tile };
+    }
+    const tileData = roughnessTileCache.get(tile.key);
+    if (!tileData || !tileData.polygons.length) {
+      return { ready: true, isRough: false, tile };
+    }
+    const px = tile.fracX * tileData.extent;
+    const py = tile.fracY * tileData.extent;
+    for (const poly of tileData.polygons) {
+      const b = poly.bbox;
+      if (px < b[0] || px > b[2] || py < b[1] || py > b[3]) continue;
+      if (pointInPolygon(px, py, poly.rings)) {
+        return { ready: true, isRough: true, tile };
+      }
+    }
+    return { ready: true, isRough: false, tile };
+  }
+
   function sampleRetrieveProfile(orig, dest, dist) {
     if (!geoData || !orig || !dest || dist < RETRIEVE_MIN_DIST) return [];
     const dLon = dest.lon - orig.lon;
@@ -229,47 +548,78 @@
       const exact = findExactSubstrate(lon, lat);
       const props = exact ? exact.props : null;
       const info = props ? SUBSTRATE_MAP[props.folk5] : null;
+      const isRegionalRock = Boolean(props && isHardRockySubstrate(props));
+      const roughSample = sampleRoughnessCached(lon, lat);
+      const isRough = roughSample.isRough;
+      const baseColor = info ? info.color : (props ? "#38bdf8" : NO_DATA_POINT_COLOR);
       return {
         fraction,
         distanceMeters: Math.round(dist * fraction),
         lon,
         lat,
         props,
-        color: info ? info.color : (props ? "#38bdf8" : NO_DATA_POINT_COLOR),
-        isRock: Boolean(props && isHardRockySubstrate(props))
+        color: !isRegionalRock && isRough ? ROUGH_POINT_COLOR : baseColor,
+        isRegionalRock,
+        isRough,
+        roughReady: roughSample.ready,
+        roughTile: roughSample.tile,
+        isRock: isRegionalRock || isRough
       };
     });
   }
 
-  function buildRetrieveWarning(targetMatch, profilePoints, dist) {
-    if (!targetMatch || !isSoftSubstrate(targetMatch.props) || !profilePoints.length || dist < RETRIEVE_MIN_DIST) {
+  function buildRetrieveWarning(targetMatch, targetRough, profilePoints, dist) {
+    if (!profilePoints.length || dist < RETRIEVE_MIN_DIST) {
+      return "";
+    }
+    if (targetMatch && isHardRockySubstrate(targetMatch.props)) {
       return "";
     }
 
     const bands = [];
     let bandStart = null;
     let bandEnd = null;
+    let bandHasRough = false;
+    let anyRoughBand = false;
+
+    const pushBand = () => {
+      bands.push({
+        from: Math.max(1, Math.round((bandStart - RETRIEVE_HALF_STEP) * dist)),
+        to: Math.min(dist, Math.round((bandEnd + RETRIEVE_HALF_STEP) * dist)),
+        hasRough: bandHasRough
+      });
+      if (bandHasRough) anyRoughBand = true;
+      bandStart = null;
+      bandEnd = null;
+      bandHasRough = false;
+    };
+
     for (const pt of profilePoints) {
       if (pt.isRock) {
         if (bandStart === null) bandStart = pt.fraction;
         bandEnd = pt.fraction;
+        if (pt.isRough) bandHasRough = true;
       } else if (bandStart !== null) {
-        bands.push({
-          from: Math.max(1, Math.round((bandStart - RETRIEVE_HALF_STEP) * dist)),
-          to: Math.min(dist, Math.round((bandEnd + RETRIEVE_HALF_STEP) * dist))
-        });
-        bandStart = null;
-        bandEnd = null;
+        pushBand();
       }
     }
     if (bandStart !== null) {
-      bands.push({
-        from: Math.max(1, Math.round((bandStart - RETRIEVE_HALF_STEP) * dist)),
-        to: Math.min(dist, Math.round((bandEnd + RETRIEVE_HALF_STEP) * dist))
-      });
+      pushBand();
     }
 
     if (!bands.length) return "";
+
+    if (anyRoughBand) {
+      if (bands.length === 1) {
+        return `Atención en recogida: el trayecto cruza zona rugosa local (lastra, pedrero o escollera) entre ${bands[0].from} m y ${bands[0].to} m de la orilla. Riesgo alto de enganche: eleva la caña al recoger y valora plomo con fusible o de aletas.`;
+      }
+      const ranges = bands.map((b) => `${b.from}–${b.to} m`).join(" y ");
+      return `Atención en recogida: el trayecto cruza zonas rugosas locales (lastra, pedrero o escollera) (${ranges} desde la orilla). Riesgo alto de enganche: eleva la caña al recoger y valora plomo con fusible o de aletas.`;
+    }
+
+    if (!targetMatch || !isSoftSubstrate(targetMatch.props)) {
+      return "";
+    }
     if (bands.length === 1) {
       return `Atención en recogida: cruza zona de roca entre ${bands[0].from} m y ${bands[0].to} m de la orilla.`;
     }
@@ -288,13 +638,50 @@
     }
   }
 
-  function buildMapStyle(pmtilesAbsUrl) {
+  function createRoughnessPatternImage() {
+    const size = 16;
+    const data = new Uint8Array(size * size * 4);
+    for (let y = 0; y < size; y++) {
+      for (let x = 0; x < size; x++) {
+        const idx = (y * size + x) * 4;
+        const diag = (x + y) % 8;
+        if (diag === 0) {
+          data[idx] = 248;
+          data[idx + 1] = 250;
+          data[idx + 2] = 252;
+          data[idx + 3] = 150;
+        } else if (diag === 1) {
+          data[idx] = 7;
+          data[idx + 1] = 16;
+          data[idx + 2] = 29;
+          data[idx + 3] = 115;
+        } else if (diag === 4 && (x % 4 === 0)) {
+          data[idx] = 226;
+          data[idx + 1] = 232;
+          data[idx + 2] = 240;
+          data[idx + 3] = 72;
+        }
+      }
+    }
+    return { width: size, height: size, data };
+  }
+
+  function ensureRoughnessPatternImage() {
+    if (!map || map.hasImage(ROUGHNESS_PATTERN_ID)) return;
+    map.addImage(ROUGHNESS_PATTERN_ID, createRoughnessPatternImage());
+  }
+
+  function buildMapStyle(pmtilesAbsUrl, detalleAbsUrl) {
     return {
       version: 8,
       sources: {
         "asturias-base": {
           type: "vector",
           url: `pmtiles://${pmtilesAbsUrl}`
+        },
+        [ROUGHNESS_SOURCE_ID]: {
+          type: "vector",
+          url: `pmtiles://${detalleAbsUrl}`
         },
         fondos: {
           type: "geojson",
@@ -436,6 +823,30 @@
           }
         },
         {
+          id: "rugosidad-pattern",
+          type: "fill",
+          source: ROUGHNESS_SOURCE_ID,
+          "source-layer": ROUGHNESS_SOURCE_LAYER,
+          minzoom: 12,
+          filter: ["==", ["get", "clase"], 1],
+          paint: {
+            "fill-pattern": ROUGHNESS_PATTERN_ID,
+            "fill-opacity": ["interpolate", ["linear"], ["zoom"], 12, 0.48, 13.5, 0.72, 15, 0.85]
+          }
+        },
+        {
+          id: "rugosidad-outline",
+          type: "line",
+          source: ROUGHNESS_SOURCE_ID,
+          "source-layer": ROUGHNESS_SOURCE_LAYER,
+          minzoom: 12,
+          filter: ["==", ["get", "clase"], 1],
+          paint: {
+            "line-color": "rgba(248, 250, 252, 0.34)",
+            "line-width": ["interpolate", ["linear"], ["zoom"], 12, 0.6, 15, 1.1]
+          }
+        },
+        {
           id: "coastline-line",
           type: "line",
           source: "asturias-base",
@@ -530,7 +941,8 @@
         distanceMeters: pt.distanceMeters,
         folk5: pt.props ? pt.props.folk5 : "",
         color: pt.color,
-        isRock: pt.isRock
+        isRock: pt.isRock,
+        isRough: pt.isRough
       },
       geometry: {
         type: "Point",
@@ -687,6 +1099,11 @@
   }
 
   function initMap() {
+    const detalleAbsUrl = new URL("./data/asturias-detalle-costa.pmtiles", window.location.href).href;
+    if (typeof pmtiles !== "undefined" && !detallePmtiles) {
+      detallePmtiles = new pmtiles.PMTiles(detalleAbsUrl);
+    }
+
     if (typeof maplibregl === "undefined" || typeof pmtiles === "undefined") {
       statusBadge.textContent = "Motor de mapa no disponible; consulta por GPS/chips activa";
       return;
@@ -696,11 +1113,12 @@
       const pmtilesAbsUrl = new URL("./data/asturias.pmtiles", window.location.href).href;
       const protocol = new pmtiles.Protocol();
       protocol.add(new pmtiles.PMTiles(pmtilesAbsUrl));
+      protocol.add(detallePmtiles);
       maplibregl.addProtocol("pmtiles", protocol.tile);
 
       map = new maplibregl.Map({
         container: "map",
-        style: buildMapStyle(pmtilesAbsUrl),
+        style: buildMapStyle(pmtilesAbsUrl, detalleAbsUrl),
         center: DEFAULT_VIEW.center,
         zoom: DEFAULT_VIEW.zoom,
         minZoom: 7.2,
@@ -709,8 +1127,16 @@
         attributionControl: false
       });
 
+      map.on("style.load", ensureRoughnessPatternImage);
+      map.on("styleimagemissing", (e) => {
+        if (e.id === ROUGHNESS_PATTERN_ID) {
+          ensureRoughnessPatternImage();
+        }
+      });
+
       map.on("load", () => {
         mapLoaded = true;
+        ensureRoughnessPatternImage();
         syncFondosSource();
         if (basePoint) {
           evaluate();
@@ -733,28 +1159,19 @@
     }
   }
 
-  function evaluate() {
-    const dist = Number(distInput.value);
-    const bearing = Number(bearingInput.value);
-    distVal.textContent = `${dist} m`;
-    bearingVal.textContent = `${bearing}° (${cardinalLabel(bearing)})`;
-    castEl.textContent = `${dist} m · ${bearing}° ${cardinalLabel(bearing)}`;
-
-    if (!basePoint) {
-      updateMapOverlay(null, null, 0, []);
-      setRetrieveWarning("");
-      return;
-    }
-
-    const target = projectPoint(basePoint.lat, basePoint.lon, dist, bearing);
-    const profilePoints = dist >= RETRIEVE_MIN_DIST
-      ? sampleRetrieveProfile(basePoint, target, dist)
-      : [];
+  function renderEvaluation(target, dist, profilePoints, targetRough) {
     coordEl.textContent = `${target.lat.toFixed(5)}, ${target.lon.toFixed(5)}`;
     updateMapOverlay(basePoint, target, dist, profilePoints);
 
     const match = findSubstrate(target.lon, target.lat);
     if (!match) {
+      if (targetRough) {
+        swatchEl.style.background = ROUGH_POINT_COLOR;
+        titleEl.textContent = "Lastra / pedrero / escollera local";
+        detailEl.textContent = "Relieve intermareal MDT05 (5 m) detecta alta rugosidad local en este punto costero. Riesgo alto de enganche: usa bajo con fusible/plomo perdido o plomo de aletas y recoge elevando la caña.";
+        setRetrieveWarning(buildRetrieveWarning(null, targetRough, profilePoints, dist));
+        return;
+      }
       swatchEl.style.background = "#475569";
       titleEl.textContent = "Fuera de área costera de Asturias";
       detailEl.textContent = "No hay polígonos marinos a menos de 10 km de estas coordenadas.";
@@ -768,13 +1185,71 @@
       color: "#38bdf8",
       note: "Clasificación geológica EMODnet."
     };
-    swatchEl.style.background = info.color;
-    titleEl.textContent = approxDist > 0 ? `${info.label} (a ~${approxDist} m)` : info.label;
+    const isRegionalRock = isHardRockySubstrate(props);
+    const approxSuffix = approxDist > 0 ? ` (a ~${approxDist} m)` : "";
     const prefix = approxDist > 0
       ? `Posición en franja costera sin cubrir en 1:250k; polígono marino más próximo a ~${approxDist} m. `
       : "";
-    detailEl.textContent = `${prefix}${info.note} (Clase original: ${props.detalle || props.folk7}).`;
-    setRetrieveWarning(buildRetrieveWarning(match, profilePoints, dist));
+
+    if (targetRough && !isRegionalRock) {
+      swatchEl.style.background = `linear-gradient(135deg, ${info.color} 50%, ${ROUGH_POINT_COLOR} 50%)`;
+      titleEl.textContent = `${info.label}${approxSuffix} · Lastra / pedrero local`;
+      detailEl.textContent = `${prefix}Relieve intermareal MDT05 (5 m) detecta alta rugosidad local (posible lastra, pedrero o escollera) aunque el sustrato regional indique ${info.label.toLowerCase()}. Riesgo alto de enganche: usa bajo con fusible/plomo perdido, plomo de aletas o recogida rápida elevando la caña. (Clase regional: ${props.detalle || props.folk7}).`;
+    } else if (targetRough && isRegionalRock) {
+      swatchEl.style.background = info.color;
+      titleEl.textContent = `${info.label}${approxSuffix} · Relieve abrupto`;
+      detailEl.textContent = `${prefix}${info.note} El relieve intermareal MDT05 (5 m) confirma alta rugosidad local (lastra, pedrero o escollera): riesgo muy alto de enroque; recomienda plomo perdido con fusible y recogida alta. (Clase original: ${props.detalle || props.folk7}).`;
+    } else {
+      swatchEl.style.background = info.color;
+      titleEl.textContent = `${info.label}${approxSuffix}`;
+      detailEl.textContent = `${prefix}${info.note} (Clase original: ${props.detalle || props.folk7}).`;
+    }
+
+    setRetrieveWarning(buildRetrieveWarning(match, targetRough, profilePoints, dist));
+  }
+
+  function evaluate() {
+    const seq = ++evalSeq;
+    const dist = Number(distInput.value);
+    const bearing = Number(bearingInput.value);
+    distVal.textContent = `${dist} m`;
+    bearingVal.textContent = `${bearing}° (${cardinalLabel(bearing)})`;
+    castEl.textContent = `${dist} m · ${bearing}° ${cardinalLabel(bearing)}`;
+
+    if (!basePoint) {
+      updateMapOverlay(null, null, 0, []);
+      setRetrieveWarning("");
+      return;
+    }
+
+    const target = projectPoint(basePoint.lat, basePoint.lon, dist, bearing);
+    const targetRoughSample = sampleRoughnessCached(target.lon, target.lat);
+    const profilePoints = dist >= RETRIEVE_MIN_DIST
+      ? sampleRetrieveProfile(basePoint, target, dist)
+      : [];
+
+    renderEvaluation(target, dist, profilePoints, targetRoughSample.isRough);
+
+    const missingTiles = new Map();
+    if (!targetRoughSample.ready) {
+      missingTiles.set(targetRoughSample.tile.key, targetRoughSample.tile);
+    }
+    for (const pt of profilePoints) {
+      if (!pt.roughReady && pt.roughTile) {
+        missingTiles.set(pt.roughTile.key, pt.roughTile);
+      }
+    }
+
+    if (missingTiles.size && detallePmtiles) {
+      Promise.all(Array.from(missingTiles.values(), (tile) => loadRoughnessTile(tile))).then(() => {
+        if (seq !== evalSeq || !basePoint) return;
+        const freshTargetRough = sampleRoughnessCached(target.lon, target.lat).isRough;
+        const freshProfile = dist >= RETRIEVE_MIN_DIST
+          ? sampleRetrieveProfile(basePoint, target, dist)
+          : [];
+        renderEvaluation(target, dist, freshProfile, freshTargetRough);
+      });
+    }
   }
 
   if (zoomInBtn) {

@@ -1,4 +1,4 @@
-const CACHE_NAME = "fondo-costa-v5";
+const CACHE_NAME = "fondo-costa-v6";
 const ASSETS = [
   "./",
   "./index.html",
@@ -10,7 +10,8 @@ const ASSETS = [
   "./vendor/maplibre-gl.css",
   "./vendor/pmtiles.js",
   "./data/asturias-fondos.geojson",
-  "./data/asturias.pmtiles"
+  "./data/asturias.pmtiles",
+  "./data/asturias-detalle-costa.pmtiles"
 ];
 
 self.addEventListener("install", (event) => {
