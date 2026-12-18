@@ -1,15 +1,18 @@
-const CACHE_NAME = "fondo-costa-v6";
+const CACHE_NAME = "fondo-costa-v9";
 const ASSETS = [
   "./",
   "./index.html",
+  "./ATTRIBUTION.md",
   "./manifest.webmanifest",
   "./css/style.css",
+  "./js/tide.js",
   "./js/app.js",
   "./icons/icon.svg",
   "./vendor/maplibre-gl.js",
   "./vendor/maplibre-gl.css",
   "./vendor/pmtiles.js",
   "./data/asturias-fondos.geojson",
+  "./data/toponimos-costa.json",
   "./data/asturias.pmtiles",
   "./data/asturias-detalle-costa.pmtiles"
 ];
