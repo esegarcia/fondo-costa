@@ -16,10 +16,16 @@ Este proyecto es 100 % estático, funciona sin servidores propios ni de terceros
 * **Fuente de datos:** [OpenStreetMap](https://www.openstreetmap.org/copyright) — © Colaboradores de OpenStreetMap.
 * **Licencia de datos:** [Open Database License (ODbL 1.0)](https://opendatacommons.org/licenses/odbl/).
 * **Empaquetado vectorial:** [Protomaps](https://protomaps.com/) (extracto regional PMTiles de Asturias, licencia BSD-3).
+* **Índice offline de topónimos:** `data/toponimos-costa.json` derivado de datos de OpenStreetMap (ODbL 1.0) / Protomaps.
 
 ## 4. Motor de Renderizado Local
 * **MapLibre GL JS v4.7.1:** Licencia BSD-3-Clause (alojado localmente en `vendor/`).
 * **PMTiles JS v3.2.0:** Licencia BSD-3-Clause (alojado localmente en `vendor/`).
 
+## 5. Marea Astronómica Offline (Síntesis Armónica)
+* **Método:** Síntesis armónica astronómica ejecutada localmente (`js/tide.js`, argumentos de equilibrio y factores nodales de Schureman/Doodson para $M_2, S_2, N_2, K_2, K_1, O_1, P_1, Q_1, M_4$ con ajuste de fase por longitud en el litoral asturiano).
+* **Constituyentes de referencia:** Basados en constituyentes armónicos científicos abiertos de dominio público / [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) (IHO / FES2014, LEGOS/CNES) calibrados para la referencia de Gijón.
+* **Alcance:** Estimación estrictamente astronómica sobre cero hidrográfico, sin corrección meteorológica (presión atmosférica, viento ni oleaje) y con fines exclusivamente orientativos.
+
 ## Aviso de Uso
-Tanto la cartografía geológica a escala 1:250.000 como la capa de rugosidad intermareal derivada del MDT05 (5 m) tienen carácter exclusivamente orientativo para pesca recreativa desde costa y no son válidas para navegación marítima.
+Tanto la cartografía geológica a escala 1:250.000, la capa de rugosidad intermareal derivada del MDT05 (5 m) como la estimación astronómica offline de marea tienen carácter exclusivamente orientativo para pesca recreativa desde costa y no son válidas para navegación marítima.
